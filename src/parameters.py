@@ -2,6 +2,7 @@
 Parameter parsing for Py3DTiles conversion tool.
 
 Handles command-line arguments for both Galaxy tool and standalone use.
+Supports single LAS/LAZ file or directory of files (from Galaxy collection).
 """
 
 import argparse
@@ -14,7 +15,7 @@ class Parameters:
     Parameters for LAS/LAZ to 3D Tiles conversion.
     
     Attributes:
-        input_path: Path to input LAS or LAZ file
+        input_path: Path to input (LAS/LAZ file or directory of files)
         output_dir: Directory where tiles will be written
         extra_fields: Optional comma-separated list of extra fields to include
         srs_out: Output CRS EPSG code (default: "4978" for ECEF)
@@ -49,7 +50,7 @@ class Parameters:
             type=Path,
             required=True,
             dest="input_path",
-            help="Input LAS or LAZ point cloud file",
+            help="Input: LAS/LAZ file or directory of LAZ files (from Galaxy collection)",
         )
         
         parser.add_argument(

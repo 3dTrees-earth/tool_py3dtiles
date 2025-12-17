@@ -17,29 +17,6 @@ from typing import Any, Dict, Optional
 import laspy
 
 
-def uncompress_laz_to_las(laz_path: Path) -> Path:
-    """
-    Uncompress a LAZ file to LAS format.
-    
-    Returns path to the uncompressed LAS file.
-    """
-    las_path = laz_path.with_suffix('.las')
-    
-    # If LAS already exists and is newer than LAZ, no need to uncompress
-    if las_path.exists():
-        try:
-            if las_path.stat().st_mtime >= laz_path.stat().st_mtime:
-                return las_path
-        except Exception:
-            pass
-    
-    # Uncompress using laspy
-    try:
-        las = laspy.read(laz_path)
-        las.write(str(las_path))
-        return las_path
-    except Exception as e:
-        raise RuntimeError(f"Failed to uncompress {laz_path.name} to LAS: {e}")
 
 
 def resolve_py3dtiles_executable() -> Path:
@@ -206,18 +183,65 @@ def normalize_sub_tileset_uris_in_points(tiles_dir: Path) -> int:
     return modified_count
 
 
+def decompress_laz_to_las(input_path: Path, output_dir: Path, logger) -> Path:
+    """
+    Decompress a LAZ file to LAS format.
+    
+    Uses laspy.read() which loads the entire file at once (more reliable than streaming).
+    
+    Args:
+        input_path: Path to LAZ file
+        output_dir: Directory to write LAS file
+        logger: Logger instance
+        
+    Returns:
+        Path to decompressed LAS file
+    """
+    import time
+    
+    output_path = output_dir / (input_path.stem + ".las")
+    
+    if input_path.suffix.lower() == '.las':
+        # Already LAS, no decompression needed
+        return input_path
+    
+    start_time = time.time()
+    size_mb = input_path.stat().st_size / (1024 * 1024)
+    logger.info(f"  Decompressing {input_path.name} ({size_mb:.1f} MB)...")
+    
+    try:
+        # Read entire LAZ file (laspy handles decompression via laszip)
+        las_data = laspy.read(input_path)
+        
+        # Write as uncompressed LAS
+        las_data.write(output_path)
+        
+        elapsed = time.time() - start_time
+        output_size_mb = output_path.stat().st_size / (1024 * 1024)
+        logger.info(f"    ✓ Decompressed to {output_path.name} ({output_size_mb:.1f} MB) in {elapsed:.1f}s")
+        
+        return output_path
+        
+    except Exception as e:
+        logger.error(f"Failed to decompress {input_path}: {e}")
+        raise RuntimeError(f"LAZ decompression failed: {e}")
+
+
 def convert_las_to_3dtiles(
-    input_path: Path,
+    input_paths: list[Path],
     output_dir: Path,
     extra_fields: Optional[str] = None,
     srs_out: Optional[str] = "4978",
     overwrite: bool = False,
 ) -> Path:
     """
-    Convert LAS/LAZ point cloud to Cesium 3D Tiles format.
+    Convert LAS/LAZ point cloud(s) to Cesium 3D Tiles format.
+    
+    LAZ files are first decompressed to LAS for reliable py3dtiles processing.
+    py3dtiles natively supports multiple input files - no pre-merge needed!
     
     Args:
-        input_path: Path to input LAS or LAZ file
+        input_paths: List of paths to input LAS or LAZ files
         output_dir: Directory where tiles will be written
         extra_fields: Comma-separated list of extra fields to include (e.g., "PredInstance")
         srs_out: Output CRS EPSG code (default: "4978" for ECEF, None to preserve original)
@@ -229,6 +253,19 @@ def convert_las_to_3dtiles(
     Raises:
         RuntimeError: If conversion fails or py3dtiles is not found
     """
+    import logging
+    import tempfile
+    logger = logging.getLogger(__name__)
+    
+    if not input_paths:
+        raise ValueError("No input files provided")
+    
+    # Log input files
+    logger.info(f"Converting {len(input_paths)} file(s) to 3D Tiles...")
+    for i, p in enumerate(input_paths, 1):
+        size_mb = p.stat().st_size / (1024 * 1024) if p.exists() else 0
+        logger.info(f"  Input {i}: {p.name} ({size_mb:.1f} MB)")
+    
     # Ensure output directory exists
     output_dir.mkdir(parents=True, exist_ok=True)
     
@@ -239,78 +276,101 @@ def convert_las_to_3dtiles(
             shutil.rmtree(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
     
-    # Ensure we have an uncompressed LAS file (py3dtiles works better with LAS than LAZ)
-    tiles_input = input_path
-    if input_path.suffix.lower() == '.laz':
+    # Decompress LAZ files to LAS for reliable py3dtiles processing
+    # Use a temp directory for decompressed files
+    with tempfile.TemporaryDirectory(prefix="py3dtiles_las_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        
+        # Decompress any LAZ files
+        decompressed_paths = []
+        has_laz = any(p.suffix.lower() == '.laz' for p in input_paths)
+        
+        if has_laz:
+            logger.info("Decompressing LAZ files to LAS...")
+        
+        for input_path in input_paths:
+            if input_path.suffix.lower() == '.laz':
+                las_path = decompress_laz_to_las(input_path, tmp_path, logger)
+                decompressed_paths.append(las_path)
+            else:
+                decompressed_paths.append(input_path)
+        
+        # Use decompressed files for conversion
+        files_for_conversion = decompressed_paths
+        
+        # Detect CRS from first input file
+        has_crs = False
+        first_file = files_for_conversion[0]
         try:
-            tiles_input = uncompress_laz_to_las(input_path)
-        except Exception:
-            # If uncompression fails, try using the LAZ file directly
-            tiles_input = input_path
-    
-    # Detect CRS from input file
-    has_crs = False
-    try:
-        las_obj = laspy.read(tiles_input)
-        try:
-            crs = las_obj.header.parse_crs()
-            has_crs = bool(crs)
-        except Exception:
-            pass
-    except Exception:
-        pass
-    
-    # Find py3dtiles executable
-    py3dtiles_exe = resolve_py3dtiles_executable()
-    
-    # Build py3dtiles command
-    cmd = [
-        str(py3dtiles_exe),
-        "convert",
-        "--out",
-        str(output_dir),
-    ]
-    
-    # Transform to ECEF only if file has CRS metadata
-    if has_crs and srs_out:
-        # Transform to ECEF (EPSG:4978) for proper Cesium camera controls.
+            las_obj = laspy.read(first_file)
+            try:
+                crs = las_obj.header.parse_crs()
+                has_crs = bool(crs)
+                logger.info(f"CRS detected: {crs}" if has_crs else "No CRS in input file")
+            except Exception:
+                pass
+        except Exception as e:
+            logger.warning(f"Could not read CRS from {first_file}: {e}")
+        
+        # Find py3dtiles executable
+        py3dtiles_exe = resolve_py3dtiles_executable()
+        logger.info(f"Using py3dtiles: {py3dtiles_exe}")
+        
+        # Build py3dtiles command
+        cmd = [
+            str(py3dtiles_exe),
+            "convert",
+            "--out",
+            str(output_dir),
+        ]
+        
+        # Transform to ECEF only if file has CRS metadata
+        if has_crs and srs_out:
+            # Transform to ECEF (EPSG:4978) for proper Cesium camera controls.
         # Even without a basemap, Cesium's 3D scene and camera rotation require ECEF coordinates
         # to work correctly. Without this, large UTM coordinates (~500k, ~5M) cause the camera
         # to rotate around Earth's center instead of the point cloud center.
-        cmd += ["--srs_out", srs_out]
-        cmd += ["--pyproj-always-xy"]  # Ensure axis order is always X,Y (East,North)
-    # If file has no CRS: keep original coordinates without transformation.
-    # This assumes coordinates are already in local/relative system suitable for visualization.
-    
-    # Add extra fields if specified
-    if extra_fields:
-        cmd += ["--extra-fields", extra_fields]
-    
-    # Add input file as final argument
-    cmd.append(str(tiles_input))
-    
-    # Run py3dtiles conversion
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    
-    # Write log file
-    log_file = output_dir / "tiles_log.txt"
-    log_file.write_text(proc.stdout)
-    
-    # Check for errors
-    if proc.returncode != 0:
-        raise RuntimeError(f"tiles conversion (py3dtiles) failed with exit code {proc.returncode}; see tiles_log.txt")
-    
-    tileset_json = output_dir / "tileset.json"
-    if not tileset_json.exists():
-        raise RuntimeError("tiles conversion did not produce tileset.json")
-    
-    # Post-process: fix potential URI issues in tileset structure
-    try:
-        modified_main = rewrite_child_tileset_uris_if_needed(output_dir)
-        normalized_count = normalize_sub_tileset_uris_in_points(output_dir)
-    except Exception:
-        # URI fixes are best-effort; don't fail the conversion if they don't work
-        pass
-    
-    return tileset_json
+            cmd += ["--srs_out", srs_out]
+            cmd += ["--pyproj-always-xy"]  # Ensure axis order is always X,Y (East,North)
+        # If file has no CRS: keep original coordinates without transformation.
+        # This assumes coordinates are already in local/relative system suitable for visualization.
+        
+        # Add extra fields if specified
+        if extra_fields:
+            cmd += ["--extra-fields", extra_fields]
+        
+        # Add verbose flag for progress output
+        cmd.append("--verbose")
+        
+        # Add decompressed LAS files as final arguments
+        for p in files_for_conversion:
+            cmd.append(str(p))
+        
+        logger.info(f"Running: {' '.join(cmd[:6])}... [{len(files_for_conversion)} files]")
+        
+        # Run py3dtiles conversion
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        
+        # Write log file
+        log_file = output_dir / "tiles_log.txt"
+        log_file.write_text(proc.stdout)
+        
+        # Check for errors
+        if proc.returncode != 0:
+            logger.error(f"py3dtiles output:\n{proc.stdout}")
+            raise RuntimeError(f"tiles conversion (py3dtiles) failed with exit code {proc.returncode}; see tiles_log.txt")
+        
+        tileset_json = output_dir / "tileset.json"
+        if not tileset_json.exists():
+            raise RuntimeError("tiles conversion did not produce tileset.json")
+        
+        # Post-process: fix potential URI issues in tileset structure
+        try:
+            modified_main = rewrite_child_tileset_uris_if_needed(output_dir)
+            normalized_count = normalize_sub_tileset_uris_in_points(output_dir)
+        except Exception:
+            # URI fixes are best-effort; don't fail the conversion if they don't work
+            pass
+        
+        return tileset_json
 
